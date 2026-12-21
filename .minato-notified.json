@@ -1,7 +1,5 @@
 {
-  "芝": [
-    "cc8bb9b7e16d3ca0a49b7486b10f0164f1caed6230b35550f54dcfd7d135ab57"
-  ],
+  "芝": [],
   "芝浦港南": [
     "14a9bcf2c8ac0c13a7df1a192ea64e4a79ce5fcfdd0440de92688f4adb8c155c",
     "557788a0b59ccce41ddb342bfd78d4e84bb4688330180d15086935fcd7f5cfb8",
@@ -9,5 +7,7 @@
   ],
   "赤坂": [],
   "高輪": [],
-  "麻布": []
+  "麻布": [
+    "2d962f7a205aefabefdbaeef8cc3d8471b55bb4670cc30a82a4c0e40715803ac"
+  ]
 }
