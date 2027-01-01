@@ -23,6 +23,11 @@ def allowed(url):
     return u.scheme == 'https' and u.netloc == 'web101.rsv.ws-scs.jp' and u.path.startswith('/web/')
 
 
+def login_action(url):
+    return url == HOME+'index.jsp' or bool(re.fullmatch(
+        re.escape(HOME)+r'rsvW(?:Ope)?(?:User)?LoginAction[.]do',url))
+
+
 def parse_date(text):
     value = re.sub(r'\([月火水木金土日](?:曜(?:日)?)?\)', '', clean(text))
     m = re.fullmatch(r'(\d{1,2})月(\d{1,2})日(\d{4})年', value)
@@ -40,8 +45,12 @@ def one(locator):
     return locator
 
 
+def matching_button(scope, name):
+    return scope.get_by_role('button',name=re.compile(r'^[^ぁ-龯A-Za-z0-9]*'+re.escape(name)+r'\s*$'))
+
+
 def button(scope, name):
-    return one(scope.get_by_role('button',name=re.compile(r'^[^ぁ-龯A-Za-z0-9]*'+re.escape(name)+r'\s*$')))
+    return one(matching_button(scope,name))
 
 
 def heading(page, name):
@@ -51,16 +60,48 @@ def heading(page, name):
 
 
 class ReadOnly:
-    """Allow one form submission in the main frame, then only reads."""
+    """Allow one credential-free login page transition, then one authentication."""
     def __init__(self, page):
         self.page = page
         self.action = None
         self.sent = False
         self.blocked = False
+        self.step = 'HOME'
+        self.reason = None
 
-    def arm(self, action):
+    def arm(self, action, control=None):
         require(allowed(action) and not self.sent and not self.blocked)
+        self.step = 'FORM'
         self.action = action
+        if action == HOME+'index.jsp' and control is not None:
+            # The site can select the destination at submit time. Observe the
+            # validated form once, without reading the body or any field values.
+            self.page.expose_binding('recordLoginPath', self.form_destination)
+            control.evaluate("""el => {
+                const form = el.form;
+                form.addEventListener('formdata', () => {
+                    if (el.isConnected && el.form === form && form.method === 'post' &&
+                        !el.hasAttribute('formaction') && !el.hasAttribute('formmethod') &&
+                        form === document.querySelector('#login #password').form &&
+                        form === document.querySelector('#login #userId').form) {
+                        const dest = new URL(form.action);
+                        if (dest.origin === location.origin && !dest.search && !dest.hash)
+                            window.recordLoginPath(dest.pathname);
+                    }
+                }, {once:true});
+            }""")
+
+    def form_destination(self, source, path):
+        if (self.step == 'FORM' and self.action == HOME+'index.jsp'
+                and not self.blocked and not self.sent
+                and source['frame'] == self.page.main_frame and isinstance(path,str)
+                and path.startswith('/web/') and login_action(urljoin(HOME,path))):
+            self.action = urljoin(HOME,path)
+
+    def stop(self, route, reason):
+        self.blocked = True
+        self.reason = self.reason or reason
+        return route.abort()
 
     def intercept(self, route):
         req = route.request
@@ -69,13 +110,19 @@ class ReadOnly:
             if not allowed(req.url):
                 return route.abort()
         elif (not self.blocked and not self.sent and req.method == 'POST'
-              and req.url == self.action and allowed(req.url)
-              and req.is_navigation_request() and req.frame == self.page.main_frame):
-            self.sent = True
-            self.action = None
+              and allowed(req.url) and req.is_navigation_request()
+              and req.frame == self.page.main_frame):
+            if (self.step == 'OPEN_FORM' and self.action is None
+                    and req.url == HOME+'rsvWTransUserLoginAction.do'):
+                self.step = 'WAIT_FORM'
+            elif self.step == 'FORM' and req.url == self.action:
+                self.sent = True
+                self.action = None
+                self.step = 'AUTH_REQUEST'
+            else:
+                return self.stop(route,'TARGET_BLOCKED')
         else:
-            self.blocked = True
-            return route.abort()
+            return self.stop(route,'METHOD_BLOCKED')
         # Inspect redirection before the browser follows it. Do not resend credentials.
         try:
             response = route.fetch(max_redirects=0, timeout=12000)
@@ -85,6 +132,8 @@ class ReadOnly:
             # Resolve each hop ourselves with the same cookie jar and no POST body.
             for _ in range(6):
                 if not (300 <= response.status < 400) or response.status == 304:
+                    if not read and self.step == 'AUTH_REQUEST':
+                        self.step = 'CHECK_SESSION'
                     return route.fulfill(response=response)
                 location = response.headers.get('location')
                 safe = (301,302,303) if method == 'POST' else (301,302,303,307,308)
@@ -96,8 +145,7 @@ class ReadOnly:
                     url, method=method, max_redirects=0, timeout=12000)
             raise ValueError('too many redirects')
         except Exception:
-            self.blocked = True
-            return route.abort()
+            return self.stop(route,'NAVIGATION_FAILED' if req.is_navigation_request() else 'RESOURCE_FAILED')
 
     def verify(self):
         require(self.sent and not self.blocked)
@@ -107,10 +155,16 @@ def login(page, user, password, guard=None):
     require(user and password)
     page.goto(HOME,wait_until='domcontentloaded')
     require(allowed(page.url))
+    if guard:
+        guard.step = 'OPEN_FORM'
     page.locator('#btn-login').click()
     container = page.locator('#login')
     container.wait_for(state='visible')
     require(allowed(page.url))
+    if guard:
+        guard.step = 'CHECK_FORM'
+        require(not guard.blocked)
+    container.locator('input#userId[type=tel]').wait_for(state='visible')
     uid = one(container.locator('input#userId[type=tel]'))
     pwd = one(container.locator('input#password[type=password]'))
     go = one(container.locator('button#btn-go[type=submit]'))
@@ -120,15 +174,16 @@ def login(page, user, password, guard=None):
     require(go.evaluate('''el => el.form && el.form.method.toLowerCase() === "post"
         && !el.hasAttribute("formmethod") && !el.hasAttribute("formaction")'''))
     action = go.evaluate("el => el.form.action")
-    require(allowed(action))
+    require(allowed(action) and (not guard or login_action(action)))
     for field in (uid, pwd):
         require(field.evaluate("el => el.form && el.form === document.querySelector('#login #btn-go').form"))
+    if guard:
+        guard.arm(action,go.element_handle())
     uid.fill(user)
     pwd.fill(password)
-    if guard:
-        guard.arm(action)
     go.click()
-    page.get_by_role('button',name='ログアウト',exact=True).wait_for(state='visible')
+    matching_button(page,'ログアウト').wait_for(state='visible')
+    button(page,'ログアウト')
     require(allowed(page.url))
 
 
@@ -183,15 +238,18 @@ def check():
             guard = ReadOnly(page)
             ctx.route('**/*', guard.intercept)
             page.set_default_timeout(12000)
-            login(page,user,password,guard)
-            guard.verify()
             try:
+                login(page,user,password,guard)
+                guard.verify()
+                guard.step = 'READ_LIST'
                 reservations(page)
+                guard.step = 'FINAL_CHECK'
+                ctx.close()
+                guard.verify()
             except Exception:
-                # Sign-in was confirmed. Do not expose page contents or exceptions.
-                return 'LIST_UNVERIFIED'
-            ctx.close()
-            guard.verify()
+                # Fixed labels only. No URLs, fields, server text or exception details.
+                print('Verification step:',guard.step,guard.reason or 'NOT_CONFIRMED')
+                return 'LIST_UNVERIFIED' if guard.step == 'READ_LIST' else 'UNVERIFIED'
             return 'OK'
         finally:
             browser.close()

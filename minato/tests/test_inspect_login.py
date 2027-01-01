@@ -74,6 +74,14 @@ class Rules(unittest.TestCase):
                 app.check()
             driver.assert_not_called()
 
+    def test_diagnostic_has_no_site_response_or_credentials(self):
+        env = dict(ENV, MINATO_USER='00000000', MINATO_PASSWORD='fixture')
+        with patch.dict(os.environ,env,clear=True), patch('playwright.sync_api.sync_playwright'), \
+                patch.object(app,'login',side_effect=ValueError('private response')), \
+                patch('builtins.print') as output:
+            self.assertEqual(app.check(),'UNVERIFIED')
+            output.assert_called_once_with('Verification step:', 'HOME', 'NOT_CONFIRMED')
+
     def test_https_origin(self):
         self.assertTrue(app.allowed(app.HOME))
         for url in ['http://web101.rsv.ws-scs.jp/web/', 'https://web101.rsv.ws-scs.jp.invalid/web/',
@@ -141,6 +149,18 @@ class Requests(unittest.TestCase):
         route.fulfill.assert_not_called()
         with self.assertRaises(ValueError):
             self.guard.verify()
+
+    def test_credential_free_transition_is_single_use(self):
+        guard=app.ReadOnly(self.page)
+        guard.step='OPEN_FORM'
+        route=self.route(app.HOME+'rsvWTransUserLoginAction.do')
+        guard.intercept(route)
+        route.fulfill.assert_called_once()
+        self.assertFalse(guard.sent)
+        guard.intercept(route)
+        route.abort.assert_called_once()
+        route.fetch.assert_called_once()
+        self.assertTrue(guard.blocked)
 
     def test_no_unexpected_writes(self):
         for route in (self.route(main=False), self.route(method='PUT'),
@@ -225,6 +245,96 @@ class UI(unittest.TestCase):
         self.page.goto(app.HOME+'home')
         with self.assertRaises(ValueError):
             app.reservations(self.page)
+
+
+
+class Navigation(unittest.TestCase):
+    """A local portal with separate form-based entry and authentication."""
+    @classmethod
+    def setUpClass(cls):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, html):
+                self.send_response(200)
+                self.send_header('Content-Type','text/html; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(html.encode())
+
+            def do_GET(self):
+                if self.path=='/web/':
+                    self.reply("""<form method="post" action="index.jsp">
+                        <button type="button" id="btn-login" onclick="this.form.action='rsvWTransUserLoginAction.do';this.form.submit()">ログイン</button></form>""")
+                elif self.path=='/web/list':
+                    self.reply(PAGES['list'])
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                data=self.rfile.read(int(self.headers.get('Content-Length','0')))
+                cls.posts.append((self.path,b'fixture-only' in data))
+                if self.path=='/web/rsvWTransUserLoginAction.do':
+                    self.reply(PAGES['login'].replace('action="home"', 'action="index.jsp"')
+                               .replace('type="submit"', 'type="submit" onclick="this.form.action=\''+cls.destination+'\'"'))
+                elif self.path in ('/web/index.jsp','/web/rsvWUserLoginAction.do'):
+                    self.reply(MENU.replace('>ログアウト','>✓ ログアウト'))
+                else:
+                    self.send_error(404)
+
+        server=ThreadingHTTPServer(('127.0.0.1',0),Site)
+        cls.addClassCleanup(server.server_close)
+        Thread(target=server.serve_forever,daemon=True).start()
+        cls.addClassCleanup(server.shutdown)
+        cls.root='http://127.0.0.1:%d/web/' % server.server_port
+        pw=sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        cls.browser=pw.chromium.launch(executable_path=os.getenv('MINATO_TEST_CHROMIUM'),
+                                       chromium_sandbox=True)
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        type(self).posts=[]
+        for name,value in [('HOME',self.root),('allowed',lambda url: url.startswith(self.root))]:
+            patcher=patch.object(app,name,value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        ctx=self.browser.new_context(service_workers='block')
+        self.addCleanup(ctx.close)
+        self.page=ctx.new_page()
+        self.page.set_default_timeout(2500)
+        self.guard=app.ReadOnly(self.page)
+        ctx.route('**/*',self.guard.intercept)
+
+    def login_with(self, dest):
+        type(self).destination=dest
+        app.login(self.page,'00000000','fixture-only',self.guard)
+
+    def test_entry_then_login_and_listing(self):
+        self.login_with('index.jsp')
+        self.guard.verify()
+        self.assertEqual(app.reservations(self.page),{date(2027,1,9)})
+        self.guard.verify()
+        self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False),('/web/index.jsp',True)])
+
+    def test_form_selected_login(self):
+        self.login_with('rsvWUserLoginAction.do')
+        self.guard.verify()
+        self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False),('/web/rsvWUserLoginAction.do',True)])
+
+    def test_reject_unrelated_login_destinations(self):
+        for endpoint in ['other', 'rsvWTransUserLoginAction.do','rsvWLoginAction.do?x=1']:
+            self.assertFalse(app.login_action(self.root+endpoint))
+
+    def test_unexpected_form_change_never_submits(self):
+        with self.assertRaises(Exception):
+            self.login_with('other')
+        self.assertTrue(self.guard.blocked)
+        self.assertFalse(self.guard.sent)
+        self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False)])
 
 
 if __name__=='__main__':
