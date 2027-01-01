@@ -20,10 +20,13 @@ concurrency:
 jobs:
   check:
     if: github.event_name == 'workflow_dispatch' || vars.MINATO_AUTO_ENABLED == 'true'
+    environment:
+      name: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && (vars.MINATO_MODE == 'preview' || vars.MINATO_MODE == 'live') && 'minato-reservations' || 'minato-notify' }}
+      deployment: false
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.ref }}
       - name: ZIP展開と整合性確認
@@ -50,12 +53,28 @@ jobs:
           python3 tests/test_all_districts.py
           python3 tests/test_notifications.py
       - name: 施設の空き確認
+        id: scan
+        env:
+          BOOKING_MODE: ${{ vars.MINATO_MODE }}
         if: inputs.test_line != true || inputs.dry_run == true
         shell: bash
         run: |
           cd "$RUNNER_TEMP/minato-source"
           rc=0
-          python3 run_all_districts.py --deadline 300 --output "$RUNNER_TEMP/minato-run" > "$RUNNER_TEMP/minato-result.json" || rc=$?
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$GITHUB_REF" == refs/heads/main && "$BOOKING_MODE" =~ ^(preview|live)$ ]]; then
+            python3 "$GITHUB_WORKSPACE/minato/scan.py" "$RUNNER_TEMP/minato-source" "$RUNNER_TEMP" || rc=$?
+            if [[ "$rc" != 0 ]]; then
+              echo "::warning::予約用の検索が不完全です。既存の土日祝検索だけで再確認します。"
+              rm -f "$RUNNER_TEMP/minato-booking.json"
+              rc=0
+              python3 run_all_districts.py --deadline 300 --output "$RUNNER_TEMP/line-recovery" > "$RUNNER_TEMP/minato-result.json" || rc=$?
+            fi
+          else
+            python3 run_all_districts.py --deadline 300 --output "$RUNNER_TEMP/minato-run" > "$RUNNER_TEMP/minato-result.json" || rc=$?
+          fi
+          if [[ "$rc" == 0 && -s "$RUNNER_TEMP/minato-booking.json" ]]; then
+            echo 'complete=true' >> "$GITHUB_OUTPUT"
+          fi
           python3 summarize_v5.py "$RUNNER_TEMP/minato-result.json" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then
             echo "::warning::検索が一部または全部失敗しました。確認済みの枠のみ通知判定します。"
@@ -82,3 +101,29 @@ jobs:
               git push origin HEAD:main
             fi
           fi
+      - name: 候補判定（未指定・手動・再実行では動かさない）
+        id: candidate
+        if: ${{ !cancelled() && steps.scan.outputs.complete == 'true' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+        env:
+          MINATO_RULES: ${{ secrets.MINATO_RULES }}
+        run: |
+          set -eo pipefail
+          result="$(python3 minato/booking.py preview "$RUNNER_TEMP/minato-booking.json")"
+          echo "$result"
+          if [[ "$result" == "Reservation: matched" ]]; then echo 'matched=true' >> "$GITHUB_OUTPUT"; fi
+      - name: 予約用の実行環境
+        id: runtime
+        if: ${{ !cancelled() && steps.candidate.outputs.matched == 'true' && vars.MINATO_MODE == 'live' }}
+        run: python3 -m pip install -q --disable-pip-version-check playwright==1.62.0
+      - name: 予約処理（当日再照合）
+        if: ${{ !cancelled() && steps.runtime.outcome == 'success' && vars.MINATO_MODE == 'live' && steps.candidate.outputs.matched == 'true' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+        env:
+          MINATO_MODE: ${{ vars.MINATO_MODE }}
+          MINATO_APPROVED: ${{ secrets.MINATO_APPROVED }}
+          MINATO_RULES: ${{ secrets.MINATO_RULES }}
+          MINATO_USER: ${{ secrets.MINATO_USER }}
+          MINATO_PASSWORD: ${{ secrets.MINATO_PASSWORD }}
+          MINATO_PG_USER: ${{ secrets.MINATO_PG_USER }}
+          MINATO_PG_HOST: ${{ secrets.MINATO_PG_HOST }}
+          MINATO_PG_PASS: ${{ secrets.MINATO_PG_PASS }}
+        run: python3 minato/booking.py live "$RUNNER_TEMP/minato-booking.json"

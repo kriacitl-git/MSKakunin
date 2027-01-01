@@ -1,0 +1,47 @@
+name: 港区の受付開始前に待機
+on:
+  schedule:
+    - cron: '45 19 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: minato-opening
+  cancel-in-progress: false
+jobs:
+  opening:
+    if: ${{ vars.MINATO_AUTO_ENABLED == 'true' && vars.MINATO_MODE == 'live' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == '1' }}
+    environment:
+      name: minato-reservations
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: 受付開始前に準備し、直前の空きを再取得
+        run: |
+          set -eo pipefail
+          python3 -m pip install -q --disable-pip-version-check playwright==1.62.0
+          unzip -q minato-facility-check-actions.zip -d "$RUNNER_TEMP/minato-source"
+          python3 minato/booking.py warm
+          python3 minato/scan.py "$RUNNER_TEMP/minato-source" "$RUNNER_TEMP"
+      - name: 日本時間5時以降に再照合して申込み
+        env:
+          MINATO_MODE: ${{ vars.MINATO_MODE }}
+          MINATO_APPROVED: ${{ secrets.MINATO_APPROVED }}
+          MINATO_RULES: ${{ secrets.MINATO_RULES }}
+          MINATO_USER: ${{ secrets.MINATO_USER }}
+          MINATO_PASSWORD: ${{ secrets.MINATO_PASSWORD }}
+          MINATO_PG_USER: ${{ secrets.MINATO_PG_USER }}
+          MINATO_PG_HOST: ${{ secrets.MINATO_PG_HOST }}
+          MINATO_PG_PASS: ${{ secrets.MINATO_PG_PASS }}
+        run: |
+          rc=0
+          python3 minato/booking.py live "$RUNNER_TEMP/minato-booking.json" --morning || rc=$?
+          if [[ "$rc" == 3 ]]; then
+            python3 minato/scan.py "$RUNNER_TEMP/minato-source" "$RUNNER_TEMP"
+            python3 minato/booking.py live "$RUNNER_TEMP/minato-booking.json"
+          else
+            exit "$rc"
+          fi
