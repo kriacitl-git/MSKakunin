@@ -1,11 +1,10 @@
 """Single read-only login check. Never print credentials, dates or response bodies."""
-from datetime import date, datetime
+from datetime import date
 import os
 import re
 import sys
 from unicodedata import normalize
 from urllib.parse import urljoin, urlsplit
-from zoneinfo import ZoneInfo
 
 HOME = 'https://web101.rsv.ws-scs.jp/web/'
 
@@ -168,8 +167,8 @@ def permitted(env):
 
 def check():
     require(permitted(os.environ))
-    if datetime.now(ZoneInfo('Asia/Tokyo')).hour < 5:
-        return 'CLOSED'
+    # A manual read check does not submit an application. Booking hours
+    # must be enforced separately in the reservation path.
     user = os.environ.pop('MINATO_USER', '')
     password = os.environ.pop('MINATO_PASSWORD', '')
     if not user or not password:
@@ -186,7 +185,11 @@ def check():
             page.set_default_timeout(12000)
             login(page,user,password,guard)
             guard.verify()
-            reservations(page)
+            try:
+                reservations(page)
+            except Exception:
+                # Sign-in was confirmed. Do not expose page contents or exceptions.
+                return 'LIST_UNVERIFIED'
             ctx.close()
             guard.verify()
             return 'OK'
