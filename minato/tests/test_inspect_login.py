@@ -40,7 +40,40 @@ class Rules(unittest.TestCase):
                 self.assertFalse(app.permitted({**ENV,k:'other'}))
     def test_missing_credentials(self):
         with patch.dict(os.environ,ENV,clear=True):
-            self.assertIn(app.check(),('CLOSED','NOT_CONFIGURED'))
+            self.assertEqual(app.check(),'NOT_CONFIGURED')
+
+    def test_manual_read_outside_application_hours(self):
+        # The clock is fixed at 00:13 JST. Authentication and all I/O are mocked.
+        env = dict(ENV, MINATO_USER='00000000', MINATO_PASSWORD='fixture')
+        with patch.dict(os.environ,env,clear=True), \
+             patch.object(app,'datetime',create=True) as clock, \
+             patch('playwright.sync_api.sync_playwright') as driver, \
+             patch.object(app,'ReadOnly'), patch.object(app,'login') as sign_in, \
+             patch.object(app,'reservations') as read:
+            clock.now.return_value.hour=0
+            clock.now.return_value.minute=13
+            self.assertEqual(app.check(),'OK')
+            sign_in.assert_called_once()
+            read.assert_called_once()
+            driver.return_value.__enter__.return_value.chromium.launch.return_value.close.assert_called_once()
+
+    def test_list_error_after_login_does_not_repeat_login(self):
+        env = dict(ENV, MINATO_USER='00000000', MINATO_PASSWORD='fixture')
+        with patch.dict(os.environ,env,clear=True), \
+             patch('playwright.sync_api.sync_playwright') as driver, \
+             patch.object(app,'ReadOnly'), patch.object(app,'login') as sign_in, \
+             patch.object(app,'reservations',side_effect=ValueError('fixture')):
+            self.assertEqual(app.check(),'LIST_UNVERIFIED')
+            sign_in.assert_called_once()
+            driver.return_value.__enter__.return_value.chromium.launch.return_value.close.assert_called_once()
+
+    def test_wrong_event_never_starts_the_browser(self):
+        env = dict(ENV, GITHUB_EVENT_NAME='schedule', MINATO_USER='00000000', MINATO_PASSWORD='fixture')
+        with patch.dict(os.environ,env,clear=True), patch('playwright.sync_api.sync_playwright') as driver:
+            with self.assertRaises(ValueError):
+                app.check()
+            driver.assert_not_called()
+
     def test_https_origin(self):
         self.assertTrue(app.allowed(app.HOME))
         for url in ['http://web101.rsv.ws-scs.jp/web/', 'https://web101.rsv.ws-scs.jp.invalid/web/',
