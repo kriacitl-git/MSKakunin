@@ -162,6 +162,17 @@ class Requests(unittest.TestCase):
         route.fetch.assert_called_once()
         self.assertTrue(guard.blocked)
 
+    def test_unarmed_input_never_sends(self):
+        for method in ('GET','HEAD','POST'):
+            guard=app.ReadOnly(self.page)
+            guard.step='FILL'
+            route=self.route(app.HOME+'index.jsp',method)
+            guard.intercept(route)
+            route.fetch.assert_not_called()
+            route.abort.assert_called_once()
+            self.assertTrue(guard.blocked)
+            self.assertFalse(guard.sent)
+
     def test_no_unexpected_writes(self):
         for route in (self.route(main=False), self.route(method='PUT'),
                       self.route(app.HOME+'other'), self.route(method='DELETE')):
@@ -266,6 +277,8 @@ class Navigation(unittest.TestCase):
                 self.wfile.write(html.encode())
 
             def do_GET(self):
+                if '?' in self.path:
+                    cls.query_received=True
                 if self.path=='/web/':
                     self.reply("""<form method="post" action="index.jsp">
                         <button type="button" id="btn-login" onclick="this.form.action='rsvWTransUserLoginAction.do';this.form.submit()">ログイン</button></form>""")
@@ -298,6 +311,7 @@ class Navigation(unittest.TestCase):
 
     def setUp(self):
         type(self).posts=[]
+        type(self).query_received=False
         for name,value in [('HOME',self.root),('allowed',lambda url: url.startswith(self.root))]:
             patcher=patch.object(app,name,value)
             patcher.start()
@@ -328,6 +342,14 @@ class Navigation(unittest.TestCase):
     def test_reject_unrelated_login_destinations(self):
         for endpoint in ['other', 'rsvWTransUserLoginAction.do','rsvWLoginAction.do?x=1']:
             self.assertFalse(app.login_action(self.root+endpoint))
+
+    def test_last_moment_get_is_never_sent(self):
+        with self.assertRaises(Exception):
+            self.login_with("index.jsp';this.form.method='get")
+        self.assertFalse(self.query_received)
+        self.assertEqual(self.guard.reason,'UNEXPECTED_READ')
+        self.assertFalse(self.guard.sent)
+        self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False)])
 
     def test_unexpected_form_change_never_submits(self):
         with self.assertRaises(Exception):

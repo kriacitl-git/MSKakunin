@@ -107,6 +107,10 @@ class ReadOnly:
         req = route.request
         read = req.method in ('GET', 'HEAD')
         if read:
+            # From the first keystroke until the one POST, reject a form
+            # changing to a URL submission, even on the same origin.
+            if self.step in ('FILL','FORM') and (req.is_navigation_request() or urlsplit(req.url).query):
+                return self.stop(route,'UNEXPECTED_READ')
             if not allowed(req.url):
                 return route.abort()
         elif (not self.blocked and not self.sent and req.method == 'POST'
@@ -178,9 +182,11 @@ def login(page, user, password, guard=None):
     for field in (uid, pwd):
         require(field.evaluate("el => el.form && el.form === document.querySelector('#login #btn-go').form"))
     if guard:
-        guard.arm(action,go.element_handle())
+        guard.step = 'FILL'
     uid.fill(user)
     pwd.fill(password)
+    if guard:
+        guard.arm(action,go.element_handle())
     go.click()
     matching_button(page,'ログアウト').wait_for(state='visible')
     button(page,'ログアウト')
