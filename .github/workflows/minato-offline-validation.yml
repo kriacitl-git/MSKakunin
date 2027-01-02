@@ -1,0 +1,22 @@
+name: Offline login regression validation
+on:
+  push:
+    branches:
+      - 'codex/minato-login-target-validation'
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout: minato
+      - name: Install test dependency
+        run: python3 -m venv "$RUNNER_TEMP/test-venv" && "$RUNNER_TEMP/test-venv/bin/python" -m pip install --disable-pip-version-check --quiet playwright==1.62.0
+      - name: Synthetic regression only (no credentials, no external portal)
+        run: |
+          export MINATO_TEST_CHROMIUM="$(command -v google-chrome)"
+          "$RUNNER_TEMP/test-venv/bin/python" -B -m unittest discover -s minato/tests -v
