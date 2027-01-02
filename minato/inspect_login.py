@@ -90,8 +90,12 @@ def session_diagnostic(page, guard):
             return 'VERIFICATION_SCREEN'
         if re.search(r'(?:利用者番号|パスワード).{0,30}(?:誤り|間違|正しく|一致しません)',body):
             return 'LOGIN_INPUT_MESSAGE'
+        if page.get_by_role('heading',name='有効期限切れ事後メッセージ',exact=True).filter(visible=True).count():
+            return 'EXPIRY_NOTICE'
         if page.locator('#login #userId, #login #password').filter(visible=True).count():
             return 'LOGIN_FORM_REMAINS'
+        if matching_button(page,'ログアウト').filter(visible=True).count()==1:
+            return 'SESSION_LOGOUT_VISIBLE'
         if page.get_by_text('ログアウト',exact=True).filter(visible=True).count():
             return 'LOGOUT_CONTROL_UNRECOGNIZED'
     except Exception:
@@ -157,6 +161,7 @@ class ReadOnly:
         self.reason = None
         self.auth_status = None
         self.widget_loaded = False
+        self.denied_resource = None
 
     def arm(self, action):
         require(login_action(action) and not self.sent and not self.blocked)
@@ -173,6 +178,15 @@ class ReadOnly:
         if widget_origin(req.url):
             try:
                 if self.blocked or not widget_request(req,self.page):
+                    # Keep denying the request. After a portal response a rejected
+                    # subresource alone says nothing about the resulting session.
+                    if (not self.blocked and self.sent and self.step == 'CHECK_SESSION'
+                            and not req.is_navigation_request()):
+                        kind = req.resource_type
+                        self.denied_resource = ('WIDGET_' + kind.upper() + '_BLOCKED'
+                            if kind in ('xhr','fetch','image','script','stylesheet','ping','other')
+                            else 'WIDGET_RESOURCE_BLOCKED')
+                        return route.abort()
                     return self.stop(route,'WIDGET_REQUEST_DENIED')
                 response = route.fetch(max_redirects=0,timeout=12000)
                 if not 200 <= response.status < 300:
@@ -275,6 +289,9 @@ def login(page, user, password, guard=None):
         matching_button(page,'ログアウト').wait_for(state='visible')
         button(page,'ログアウト')
         require(allowed(page.url))
+        if guard:
+            require(guard.auth_status is not None and 200 <= guard.auth_status < 300)
+            require(session_diagnostic(page,guard) == 'SESSION_LOGOUT_VISIBLE')
     except Exception:
         if guard and guard.step == 'CHECK_SESSION' and not guard.blocked:
             guard.reason = session_diagnostic(page,guard)
@@ -356,6 +373,8 @@ def check():
                 guard.verify()
             except Exception:
                 # Fixed labels only. No URLs, fields, server text or exception details.
+                if guard.denied_resource:
+                    print('Blocked resource:',guard.denied_resource)
                 print('Verification step:',guard.step,guard.reason or 'NOT_CONFIRMED')
                 return 'LIST_UNVERIFIED' if guard.step.startswith('READ_LIST') else 'UNVERIFIED'
             return 'OK'

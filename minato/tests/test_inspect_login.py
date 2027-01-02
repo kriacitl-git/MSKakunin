@@ -185,6 +185,24 @@ class Requests(unittest.TestCase):
         self.assertFalse(self.guard.sent)
         self.assertEqual(self.guard.step,'CHECK_WIDGET')
 
+    def test_rejected_resource_after_response_is_never_sent(self):
+        self.guard.intercept(self.route())
+        route=self.widget('POST','fetch',True)
+        self.guard.intercept(route)
+        route.fetch.assert_not_called()
+        route.abort.assert_called_once()
+        self.assertEqual(self.guard.denied_resource,'WIDGET_FETCH_BLOCKED')
+        self.assertFalse(self.guard.blocked)
+
+    def test_widget_navigation_still_fatal_after_response(self):
+        self.guard.intercept(self.route())
+        route=self.widget('POST','document',True)
+        self.guard.intercept(route)
+        route.fetch.assert_not_called()
+        route.abort.assert_called_once()
+        with self.assertRaises(ValueError):
+            self.guard.verify()
+
     def test_read_only_after_sign_in(self):
         route=self.route()
         self.guard.intercept(route)
@@ -458,6 +476,30 @@ class Navigation(unittest.TestCase):
         with self.assertRaises(Exception):
             self.login_with('rsvWUserAttestationLoginAction.do')
         self.assertEqual(self.guard.reason,'VERIFICATION_SCREEN')
+        self.assertEqual(len(self.posts),2)
+
+    def test_expiry_diagnosed_despite_denied_image(self):
+        type(self).auth_page=('<img src="https://www.google.com/recaptcha/fixture.png">'
+            '<h2>有効期限切れ事後メッセージ</h2><button>確認</button>')
+        with self.assertRaises(Exception):
+            self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.reason,'EXPIRY_NOTICE')
+        self.assertEqual(self.guard.denied_resource,'WIDGET_IMAGE_BLOCKED')
+        self.assertEqual(len(self.posts),2)
+
+    def test_authenticated_list_after_denied_image(self):
+        type(self).auth_page=MENU+'<img src="https://www.google.com/recaptcha/fixture.png">'
+        self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.denied_resource,'WIDGET_IMAGE_BLOCKED')
+        self.assertEqual(app.reservations(self.page,self.guard),{date(2027,1,9)})
+        self.guard.verify()
+        self.assertEqual(len(self.posts),2)
+
+    def test_auth_challenge_with_logout_stops(self):
+        type(self).auth_page='<button>ログアウト</button><h2>認証コード</h2>'
+        with self.assertRaises(Exception):
+            self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.reason,'ADDITIONAL_AUTH_SCREEN')
         self.assertEqual(len(self.posts),2)
 
     def test_unknown_authentication_screen_stops(self):
