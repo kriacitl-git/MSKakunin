@@ -82,6 +82,18 @@ class Rules(unittest.TestCase):
             self.assertEqual(app.check(),'UNVERIFIED')
             output.assert_called_once_with('Verification step:', 'HOME', 'NOT_CONFIRMED')
 
+    def test_public_form_wiring(self):
+        control=Mock()
+        info={'action':app.HOME+'index.jsp',
+              'handler':'javascript:submitLogin(document.form1,gRsvWUserAttestationLoginAction, event);',
+              'submit':'return false;'}
+        control.evaluate.return_value=info
+        self.assertEqual(app.validated_login_action(control),app.HOME+'rsvWUserAttestationLoginAction.do')
+        for key in info:
+            control.evaluate.return_value={**info,key:'unexpected'}
+            with self.assertRaises(ValueError):
+                app.validated_login_action(control)
+
     def test_https_origin(self):
         self.assertTrue(app.allowed(app.HOME))
         for url in ['http://web101.rsv.ws-scs.jp/web/', 'https://web101.rsv.ws-scs.jp.invalid/web/',
@@ -93,7 +105,7 @@ class Requests(unittest.TestCase):
     def setUp(self):
         self.page=Mock()
         self.guard=app.ReadOnly(self.page)
-        self.endpoint=app.HOME+'home'
+        self.endpoint=app.HOME+'rsvWUserAttestationLoginAction.do'
         self.guard.arm(self.endpoint)
 
     def route(self, url=None, method='POST', main=True):
@@ -174,7 +186,7 @@ class Requests(unittest.TestCase):
             self.assertFalse(guard.sent)
 
     def test_no_unexpected_writes(self):
-        for route in (self.route(main=False), self.route(method='PUT'),
+        for route in (self.route(app.HOME+'index.jsp'), self.route(app.HOME+'rsvWUserLoginAction.do'), self.route(app.HOME+'rsvWUserAttestationLoginAction.do?x=1'), self.route(main=False), self.route(method='PUT'),
                       self.route(app.HOME+'other'), self.route(method='DELETE')):
             guard=app.ReadOnly(self.page)
             guard.arm(self.endpoint)
@@ -291,9 +303,13 @@ class Navigation(unittest.TestCase):
                 data=self.rfile.read(int(self.headers.get('Content-Length','0')))
                 cls.posts.append((self.path,b'fixture-only' in data))
                 if self.path=='/web/rsvWTransUserLoginAction.do':
-                    self.reply(PAGES['login'].replace('action="home"', 'action="index.jsp"')
-                               .replace('type="submit"', 'type="submit" onclick="this.form.action=\''+cls.destination+'\'"'))
-                elif self.path in ('/web/index.jsp','/web/rsvWUserLoginAction.do'):
+                    self.reply(PAGES['login'].replace('action="home"', 'action="index.jsp" name="form1" onsubmit="return false;"')
+                               .replace('type="submit"', 'type="submit" onclick="javascript:submitLogin(document.form1,gRsvWUserAttestationLoginAction, event);"')
+                               + "<script>var gRsvWUserAttestationLoginAction = "
+                               + repr(cls.destination)
+                               + ";function submitLogin(form,action,event){event.preventDefault();form.action=action;"
+                               + cls.mutation + "form.submit();}</script>")
+                elif self.path == '/web/rsvWUserAttestationLoginAction.do':
                     self.reply(MENU.replace('>ログアウト','>✓ ログアウト'))
                 else:
                     self.send_error(404)
@@ -323,29 +339,30 @@ class Navigation(unittest.TestCase):
         self.guard=app.ReadOnly(self.page)
         ctx.route('**/*',self.guard.intercept)
 
-    def login_with(self, dest):
+    def login_with(self, dest, mutation=''):
         type(self).destination=dest
+        type(self).mutation=mutation
         app.login(self.page,'00000000','fixture-only',self.guard)
 
     def test_entry_then_login_and_listing(self):
-        self.login_with('index.jsp')
+        self.login_with('rsvWUserAttestationLoginAction.do')
         self.guard.verify()
         self.assertEqual(app.reservations(self.page),{date(2027,1,9)})
         self.guard.verify()
-        self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False),('/web/index.jsp',True)])
+        self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False),('/web/rsvWUserAttestationLoginAction.do',True)])
 
     def test_form_selected_login(self):
-        self.login_with('rsvWUserLoginAction.do')
+        self.login_with('rsvWUserAttestationLoginAction.do')
         self.guard.verify()
-        self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False),('/web/rsvWUserLoginAction.do',True)])
+        self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False),('/web/rsvWUserAttestationLoginAction.do',True)])
 
     def test_reject_unrelated_login_destinations(self):
-        for endpoint in ['other', 'rsvWTransUserLoginAction.do','rsvWLoginAction.do?x=1']:
+        for endpoint in ['other', 'index.jsp', 'rsvWTransUserLoginAction.do','rsvWUserLoginAction.do','rsvWUserAttestationLoginAction.do?x=1']:
             self.assertFalse(app.login_action(self.root+endpoint))
 
     def test_last_moment_get_is_never_sent(self):
         with self.assertRaises(Exception):
-            self.login_with("index.jsp';this.form.method='get")
+            self.login_with("rsvWUserAttestationLoginAction.do", "form.method='get';")
         self.assertFalse(self.query_received)
         self.assertEqual(self.guard.reason,'UNEXPECTED_READ')
         self.assertFalse(self.guard.sent)
