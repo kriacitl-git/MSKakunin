@@ -32,7 +32,28 @@ PAGES = {
 }
 
 
+CARD = """予約番号：00000001
+利用日：5月3日(月曜) 祝日 2027年
+時間：09時00分～12時00分
+館・施設：架空学校 体育館全面（休日）
+設備予約：なし
+支払状況：支払前
+備考：
+取消"""
+
+
 class Rules(unittest.TestCase):
+    def test_same_number_can_cover_two_slots(self):
+        second=CARD.replace('09時00分～12時00分','12時00分〜15時00分')
+        self.assertEqual(app.mobile_dates('予約受付一覧'+CARD+second),{date(2027,5,3)})
+
+    def test_malformed_card_does_not_erase_conflicts(self):
+        for invalid in (CARD[:16],CARD.replace('利用日','利用'),CARD.replace('09時','14時'),
+                        CARD.replace('09時00','09時60'),CARD.replace('5月','15月'),
+                        CARD.replace('予約番号：','予約番号'), '予約はありません'):
+            with self.assertRaises(ValueError):
+                app.mobile_dates('予約受付一覧'+CARD+invalid)
+
     def test_manual_owner_main_only(self):
         self.assertTrue(app.permitted(ENV))
         for k in ENV:
@@ -264,6 +285,21 @@ class UI(unittest.TestCase):
             guard.verify()
         self.assertNotIn(('other','POST'),self.requests)
 
+    def test_mobile_list_without_cancellation(self):
+        self.page.set_viewport_size({'width':390,'height':800})
+        self.pages['list']=MENU+'<h2>予約受付一覧</h2>'+''.join(
+            '<section>'+card.replace(chr(10),'<br>').replace('取消',"""<button onclick="location.href='cancel'">取消</button>""")+'</section>'
+            for card in (CARD,CARD.replace('00000001','00000002').replace('3日(月曜) 祝日','9日(日曜)')))
+        self.page.goto(app.HOME+'home')
+        self.assertEqual(app.reservations(self.page),{date(2027,5,3),date(2027,5,9)})
+        self.assertEqual(self.requests,[('home','GET'),('list','GET')])
+
+    def test_mobile_cards_inside_layout_table(self):
+        self.pages['list']=MENU+'<h2>予約受付一覧</h2><table><tr><td>'+CARD.replace(chr(10),'<br>')+'</td></tr></table>'
+        self.page.goto(app.HOME+'home')
+        self.assertEqual(app.reservations(self.page),{date(2027,5,3)})
+        self.assertEqual(self.requests,[('home','GET'),('list','GET')])
+
     def test_incomplete_list_is_rejected(self):
         self.pages['list']+='<button>さらに表示</button>'
         self.page.goto(app.HOME+'home')
@@ -391,6 +427,14 @@ class Navigation(unittest.TestCase):
         with self.assertRaises(Exception):
             self.login_with('rsvWUserAttestationLoginAction.do')
         self.assertEqual(self.guard.reason,'VERIFICATION_SCREEN')
+        self.assertEqual(len(self.posts),2)
+
+    def test_expiry_notice_is_not_accepted_automatically(self):
+        type(self).auth_page="""<h2>有効期限切れ事後メッセージ</h2>
+            <form method="post" action="update"><button>確認</button></form>"""
+        with self.assertRaises(Exception):
+            self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.reason,'EXPIRY_NOTICE')
         self.assertEqual(len(self.posts),2)
 
     def test_unknown_authentication_screen_stops(self):
