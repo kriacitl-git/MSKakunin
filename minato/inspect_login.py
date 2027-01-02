@@ -44,6 +44,7 @@ def validated_login_action(control):
 
 def parse_date(text):
     value = re.sub(r'\([月火水木金土日](?:曜(?:日)?)?\)', '', clean(text))
+    value = re.sub(r'(?<=日)祝日(?=[0-9]{4}年$)', '', value)
     m = re.fullmatch(r'(\d{1,2})月(\d{1,2})日(\d{4})年', value)
     if m:
         month, day, year = map(int, m.groups())
@@ -52,6 +53,26 @@ def parse_date(text):
         require(m)
         year, month, day = map(int, m.groups())
     return date(year, month, day)
+
+
+def mobile_dates(text):
+    """Validate all visible cards before collapsing slots to occupied days."""
+    body = clean(text)
+    require(body.count('予約受付一覧') == 1)
+    cards = body.split('予約受付一覧',1)[1].split('予約番号:')
+    require(len(cards)>1 and body.count('予約番号') == len(cards)-1)
+    require(body.count('利用日:') == len(cards)-1)
+    require('予約はありません' not in body)
+    dates=set()
+    for card in cards[1:]:
+        match=re.fullmatch(
+            r'[0-9]+利用日:([^:]+)時間:([0-9]{1,2})時([0-9]{2})分[〜~]([0-9]{1,2})時([0-9]{2})分'
+            r'館・施設:([^:]+)設備予約:([^:]+)支払状況:([^:]+)備考:.*',card)
+        require(match)
+        h,m,end_h,end_m=map(int,match.group(2,3,4,5))
+        require(m<60 and end_m<60 and 60*h+m < 60*end_h+end_m <= 1440)
+        dates.add(parse_date(match[1]))
+    return dates
 
 
 def one(locator):
@@ -90,6 +111,8 @@ def session_diagnostic(page, guard):
             return 'VERIFICATION_SCREEN'
         if re.search(r'(?:利用者番号|パスワード).{0,30}(?:誤り|間違|正しく|一致しません)',body):
             return 'LOGIN_INPUT_MESSAGE'
+        if page.get_by_role('heading',name='有効期限切れ事後メッセージ',exact=True).count():
+            return 'EXPIRY_NOTICE'
         if page.locator('#login #userId, #login #password').filter(visible=True).count():
             return 'LOGIN_FORM_REMAINS'
         if page.get_by_text('ログアウト',exact=True).filter(visible=True).count():
@@ -240,6 +263,9 @@ def reservations(page, guard=None):
         require(not page.get_by_text(phrase,exact=True).filter(visible=True).count())
     tables = page.locator('table:visible').filter(has_text='予約番号')
     if not tables.count():
+        body=page.locator('body').inner_text()
+        if '予約番号' in body or '利用日:' in clean(body):
+            return mobile_dates(body)
         require(page.get_by_text(re.compile(r'^予約(?:情報|受付|データ)?(?:は|が)ありません。?$')).filter(visible=True).count()==1)
         return set()
     table = one(tables)
