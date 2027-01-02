@@ -294,6 +294,12 @@ class UI(unittest.TestCase):
         self.assertEqual(app.reservations(self.page),{date(2027,5,3),date(2027,5,9)})
         self.assertEqual(self.requests,[('home','GET'),('list','GET')])
 
+    def test_mobile_cards_inside_layout_table(self):
+        self.pages['list']=MENU+'<h2>予約受付一覧</h2><table><tr><td>'+CARD.replace(chr(10),'<br>')+'</td></tr></table>'
+        self.page.goto(app.HOME+'home')
+        self.assertEqual(app.reservations(self.page),{date(2027,5,3)})
+        self.assertEqual(self.requests,[('home','GET'),('list','GET')])
+
     def test_incomplete_list_is_rejected(self):
         self.pages['list']+='<button>さらに表示</button>'
         self.page.goto(app.HOME+'home')
