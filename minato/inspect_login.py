@@ -207,8 +207,8 @@ def login(page, user, password, guard=None):
     pwd.fill(password)
     if guard:
         guard.arm(action)
-    go.click()
     try:
+        go.click()
         matching_button(page,'ログアウト').wait_for(state='visible')
         button(page,'ログアウト')
         require(allowed(page.url))

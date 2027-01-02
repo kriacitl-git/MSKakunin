@@ -363,6 +363,22 @@ class Navigation(unittest.TestCase):
         self.assertEqual(self.guard.reason,'LOGIN_INPUT_MESSAGE')
         self.assertEqual(len(self.posts),2)
 
+    def test_click_timeout_after_auth_response_is_diagnosed(self):
+        from playwright.sync_api import Locator, TimeoutError
+        type(self).auth_page=PAGES['login']
+        original=Locator.click
+        def click_then_timeout(locator, *args, **kwargs):
+            is_go=locator.get_attribute('id')=='btn-go'
+            result=original(locator,*args,**kwargs)
+            if is_go:
+                raise TimeoutError('synthetic navigation timeout')
+            return result
+        with patch.object(Locator,'click',click_then_timeout):
+            with self.assertRaises(TimeoutError):
+                self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.reason,'LOGIN_FORM_REMAINS')
+        self.assertEqual(len(self.posts),2)
+
     def test_additional_authentication_stops_without_replay(self):
         type(self).auth_page='<h2>認証コード</h2><input><button>確認</button>'
         with self.assertRaises(Exception):
