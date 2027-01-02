@@ -24,8 +24,22 @@ def allowed(url):
 
 
 def login_action(url):
-    return url == HOME+'index.jsp' or bool(re.fullmatch(
-        re.escape(HOME)+r'rsvW(?:Ope)?(?:User)?LoginAction[.]do',url))
+    # Exact submitLogin target on the public login screen.
+    return url == HOME+'rsvWUserAttestationLoginAction.do'
+
+
+def validated_login_action(control):
+    # The public form starts at index.jsp, but its submit handler selects
+    # the authentication endpoint. Validate its wiring before filling fields.
+    info = control.evaluate("""el => ({
+        action: el.form.action,
+        handler: el.getAttribute('onclick'),
+        submit: el.form.getAttribute('onsubmit')
+    })""")
+    require(info['action'] == HOME+'index.jsp')
+    require(info['handler'] == 'javascript:submitLogin(document.form1,gRsvWUserAttestationLoginAction, event);')
+    require(info['submit'] == 'return false;')
+    return HOME+'rsvWUserAttestationLoginAction.do'
 
 
 def parse_date(text):
@@ -69,34 +83,10 @@ class ReadOnly:
         self.step = 'HOME'
         self.reason = None
 
-    def arm(self, action, control=None):
-        require(allowed(action) and not self.sent and not self.blocked)
+    def arm(self, action):
+        require(login_action(action) and not self.sent and not self.blocked)
         self.step = 'FORM'
         self.action = action
-        if action == HOME+'index.jsp' and control is not None:
-            # The site can select the destination at submit time. Observe the
-            # validated form once, without reading the body or any field values.
-            self.page.expose_binding('recordLoginPath', self.form_destination)
-            control.evaluate("""el => {
-                const form = el.form;
-                form.addEventListener('formdata', () => {
-                    if (el.isConnected && el.form === form && form.method === 'post' &&
-                        !el.hasAttribute('formaction') && !el.hasAttribute('formmethod') &&
-                        form === document.querySelector('#login #password').form &&
-                        form === document.querySelector('#login #userId').form) {
-                        const dest = new URL(form.action);
-                        if (dest.origin === location.origin && !dest.search && !dest.hash)
-                            window.recordLoginPath(dest.pathname);
-                    }
-                }, {once:true});
-            }""")
-
-    def form_destination(self, source, path):
-        if (self.step == 'FORM' and self.action == HOME+'index.jsp'
-                and not self.blocked and not self.sent
-                and source['frame'] == self.page.main_frame and isinstance(path,str)
-                and path.startswith('/web/') and login_action(urljoin(HOME,path))):
-            self.action = urljoin(HOME,path)
 
     def stop(self, route, reason):
         self.blocked = True
@@ -178,7 +168,9 @@ def login(page, user, password, guard=None):
     require(go.evaluate('''el => el.form && el.form.method.toLowerCase() === "post"
         && !el.hasAttribute("formmethod") && !el.hasAttribute("formaction")'''))
     action = go.evaluate("el => el.form.action")
-    require(allowed(action) and (not guard or login_action(action)))
+    require(allowed(action))
+    if guard:
+        action = validated_login_action(go)
     for field in (uid, pwd):
         require(field.evaluate("el => el.form && el.form === document.querySelector('#login #btn-go').form"))
     if guard:
@@ -186,7 +178,7 @@ def login(page, user, password, guard=None):
     uid.fill(user)
     pwd.fill(password)
     if guard:
-        guard.arm(action,go.element_handle())
+        guard.arm(action)
     go.click()
     matching_button(page,'ログアウト').wait_for(state='visible')
     button(page,'ログアウト')
