@@ -118,6 +118,73 @@ class Requests(unittest.TestCase):
         route.fetch.return_value.status=200
         return route
 
+    def widget(self,method='GET',resource='document',main=False):
+        self.page.main_frame.url=app.HOME
+        route=self.route('https://www.google.com/recaptcha/api2/anchor',method,main)
+        req=route.request
+        req.resource_type=resource
+        req.is_navigation_request.return_value=resource=='document'
+        if not main:
+            req.frame.parent_frame=self.page.main_frame
+            req.frame.url='https://www.google.com/recaptcha/api2/anchor'
+        return route
+
+    def test_widget_resources_and_frame(self):
+        for route in [self.widget('GET','script',True),self.widget(),
+                      self.widget('POST','xhr'),self.widget('GET','stylesheet')]:
+            self.guard.intercept(route)
+            route.fetch.assert_called_once_with(max_redirects=0,timeout=12000)
+            route.fulfill.assert_called_once()
+            self.assertFalse(self.guard.sent)
+        self.assertTrue(self.guard.widget_loaded)
+
+    def test_no_widget_form_or_main_frame_submission(self):
+        for route in [self.widget('POST','xhr',True),self.widget('POST','document'),
+                      self.widget('GET','document',True),self.widget('PUT','xhr'),
+                      self.widget('GET','fetch',True)]:
+            guard=app.ReadOnly(self.page)
+            guard.intercept(route)
+            route.fetch.assert_not_called()
+            route.abort.assert_called_once()
+            self.assertFalse(guard.sent)
+
+    def test_no_widget_redirect_or_foreign_frame(self):
+        for route in [self.widget(),self.widget('POST','fetch')]:
+            guard=app.ReadOnly(self.page)
+            if route.request.method=='GET':
+                route.fetch.return_value.status=302
+            else:
+                route.request.frame.url=app.HOME
+            guard.intercept(route)
+            route.abort.assert_called_once()
+            route.fulfill.assert_not_called()
+            self.assertFalse(guard.widget_loaded)
+
+    def test_reject_widget_lookalikes(self):
+        for url in ['https://www.google.com.invalid/recaptcha/api.js',
+                    'http://www.google.com/recaptcha/api.js',
+                    'https://www.google.com/recaptcha/../other',
+                    'https://www.google.com/recaptcha/%2e%2e/other',
+                    'https://www.google.com/other','https://user@www.google.com/recaptcha/']:
+            self.assertIsNone(app.widget_origin(url))
+
+    def test_widget_waits_for_frame_before_input(self):
+        frame=Mock(parent_frame=self.page.main_frame,url="https://www.google.com/recaptcha/api2/anchor")
+        self.page.frames=[frame]
+        self.page.locator.return_value.count.return_value=1
+        self.guard.widget_loaded=True
+        app.wait_for_widget(self.page,self.guard)
+        frame.wait_for_load_state.assert_called_once_with("domcontentloaded")
+        self.page.wait_for_event.assert_not_called()
+
+    def test_widget_missing_stops_before_input(self):
+        self.page.frames=[]
+        self.page.locator.return_value.count.return_value=1
+        with self.assertRaises(ValueError):
+            app.wait_for_widget(self.page,self.guard)
+        self.assertFalse(self.guard.sent)
+        self.assertEqual(self.guard.step,'CHECK_WIDGET')
+
     def test_read_only_after_sign_in(self):
         route=self.route()
         self.guard.intercept(route)

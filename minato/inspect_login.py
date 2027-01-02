@@ -99,6 +99,53 @@ def session_diagnostic(page, guard):
     return 'SESSION_SCREEN_UNRECOGNIZED'
 
 
+def widget_origin(url):
+    u = urlsplit(url)
+    if (u.scheme == 'https' and u.netloc in ('www.google.com','recaptcha.google.com','www.gstatic.com')
+            and u.path.startswith('/recaptcha/') and '%' not in u.path
+            and '..' not in u.path and chr(92) not in u.path):
+        return u.netloc
+    return None
+
+
+def widget_request(req, page):
+    """Let the site's own widget load. Never submit a form to a third party."""
+    host = widget_origin(req.url)
+    if not host:
+        return False
+    frame = req.frame
+    main = page.main_frame
+    if frame == main:
+        return (allowed(main.url) and req.method == 'GET' and not req.is_navigation_request()
+                and req.resource_type == 'script' and host in ('www.google.com','www.gstatic.com'))
+    if frame.parent_frame != main or not allowed(main.url):
+        return False
+    if req.is_navigation_request():
+        return (req.method == 'GET' and req.resource_type == 'document'
+                and host in ('www.google.com','recaptcha.google.com'))
+    if widget_origin(frame.url) not in ('www.google.com','recaptcha.google.com'):
+        return False
+    if req.method == 'GET':
+        return req.resource_type in ('script','stylesheet','image','font','xhr','fetch','other')
+    return (req.method == 'POST' and host == 'www.google.com'
+            and req.resource_type in ('xhr','fetch') and widget_origin(frame.url) == host)
+
+
+def wait_for_widget(page, guard):
+    # Only wait for the public frame to load. Never interact with a challenge.
+    if page.locator('script[src*="/recaptcha/"],iframe[src*="/recaptcha/"]').count():
+        guard.step = 'CHECK_WIDGET'
+        def anchor(f):
+            return (f.parent_frame == page.main_frame and
+                    widget_origin(f.url) in ('www.google.com','recaptcha.google.com') and
+                    urlsplit(f.url).path.endswith('/anchor'))
+        frame = next((f for f in page.frames if anchor(f)), None)
+        if frame is None:
+            frame = page.wait_for_event('framenavigated', predicate=anchor)
+        frame.wait_for_load_state('domcontentloaded')
+        require(guard.widget_loaded and not guard.blocked)
+
+
 class ReadOnly:
     """Allow one credential-free login page transition, then one authentication."""
     def __init__(self, page):
@@ -109,6 +156,7 @@ class ReadOnly:
         self.step = 'HOME'
         self.reason = None
         self.auth_status = None
+        self.widget_loaded = False
 
     def arm(self, action):
         require(login_action(action) and not self.sent and not self.blocked)
@@ -122,6 +170,18 @@ class ReadOnly:
 
     def intercept(self, route):
         req = route.request
+        if widget_origin(req.url):
+            try:
+                if self.blocked or not widget_request(req,self.page):
+                    return self.stop(route,'WIDGET_REQUEST_DENIED')
+                response = route.fetch(max_redirects=0,timeout=12000)
+                if not 200 <= response.status < 300:
+                    return self.stop(route,'WIDGET_UNAVAILABLE')
+                if req.is_navigation_request() and urlsplit(req.url).path.endswith('/anchor'):
+                    self.widget_loaded = True
+                return route.fulfill(response=response)
+            except Exception:
+                return self.stop(route,'WIDGET_UNAVAILABLE')
         read = req.method in ('GET', 'HEAD')
         if read:
             # From the first keystroke until the one POST, reject a form
@@ -135,6 +195,7 @@ class ReadOnly:
               and req.frame == self.page.main_frame):
             if (self.step == 'OPEN_FORM' and self.action is None
                     and req.url == HOME+'rsvWTransUserLoginAction.do'):
+                self.widget_loaded = False
                 self.step = 'WAIT_FORM'
             elif self.step == 'FORM' and req.url == self.action:
                 self.sent = True
@@ -202,6 +263,8 @@ def login(page, user, password, guard=None):
     for field in (uid, pwd):
         require(field.evaluate("el => el.form && el.form === document.querySelector('#login #btn-go').form"))
     if guard:
+        wait_for_widget(page,guard)
+        require(not guard.blocked)
         guard.step = 'FILL'
     uid.fill(user)
     pwd.fill(password)
