@@ -73,6 +73,32 @@ def heading(page, name):
     button(page,'ログアウト')
 
 
+def session_diagnostic(page, guard):
+    """Classify failure locally. Never return page text or credentials."""
+    if not allowed(page.url):
+        return 'UNEXPECTED_SESSION_ORIGIN'
+    if guard.auth_status in (401,403,429):
+        return 'AUTH_HTTP_DENIED'
+    if guard.auth_status is not None and guard.auth_status >= 500:
+        return 'AUTH_SERVICE_ERROR'
+    try:
+        # Only use visible messages; do not read values, screenshots, or response bodies.
+        body = page.locator('body').inner_text(timeout=2000)
+        if re.search(r'認証コード|ワンタイムパスワード|二段階認証|二要素認証|多要素認証',body):
+            return 'ADDITIONAL_AUTH_SCREEN'
+        if re.search(r'ロボットではありません|人間であることを確認|CAPTCHA|ロボット認証',body,re.I):
+            return 'VERIFICATION_SCREEN'
+        if re.search(r'(?:利用者番号|パスワード).{0,30}(?:誤り|間違|正しく|一致しません)',body):
+            return 'LOGIN_INPUT_MESSAGE'
+        if page.locator('#login #userId, #login #password').filter(visible=True).count():
+            return 'LOGIN_FORM_REMAINS'
+        if page.get_by_text('ログアウト',exact=True).filter(visible=True).count():
+            return 'LOGOUT_CONTROL_UNRECOGNIZED'
+    except Exception:
+        return 'SESSION_SCREEN_UNREADABLE'
+    return 'SESSION_SCREEN_UNRECOGNIZED'
+
+
 class ReadOnly:
     """Allow one credential-free login page transition, then one authentication."""
     def __init__(self, page):
@@ -82,6 +108,7 @@ class ReadOnly:
         self.blocked = False
         self.step = 'HOME'
         self.reason = None
+        self.auth_status = None
 
     def arm(self, action):
         require(login_action(action) and not self.sent and not self.blocked)
@@ -127,6 +154,7 @@ class ReadOnly:
             for _ in range(6):
                 if not (300 <= response.status < 400) or response.status == 304:
                     if not read and self.step == 'AUTH_REQUEST':
+                        self.auth_status = response.status
                         self.step = 'CHECK_SESSION'
                     return route.fulfill(response=response)
                 location = response.headers.get('location')
@@ -179,16 +207,34 @@ def login(page, user, password, guard=None):
     pwd.fill(password)
     if guard:
         guard.arm(action)
-    go.click()
-    matching_button(page,'ログアウト').wait_for(state='visible')
-    button(page,'ログアウト')
-    require(allowed(page.url))
+    try:
+        go.click()
+        matching_button(page,'ログアウト').wait_for(state='visible')
+        button(page,'ログアウト')
+        require(allowed(page.url))
+    except Exception:
+        if guard and guard.step == 'CHECK_SESSION' and not guard.blocked:
+            guard.reason = session_diagnostic(page,guard)
+        raise
 
 
-def reservations(page):
+def reservations(page, guard=None):
+    # Only the labelled list navigation is used. Never select cancellation
+    # controls or submit any application. Unknown screens fail closed.
+    if guard:
+        guard.step = 'READ_LIST_MENU'
     page.get_by_role('link',name=re.compile('^予約(?:[^ぁ-龯]*)$')).click()
-    page.get_by_text('予約の確認・取消',exact=True).click()
+    if guard:
+        guard.step = 'READ_LIST_LINK'
+    link = page.get_by_text('予約の確認・取消',exact=True).filter(visible=True)
+    link.wait_for(state='visible')
+    one(link).click()
+    if guard:
+        guard.step = 'READ_LIST_SCREEN'
     heading(page,'予約受付一覧')
+    if guard:
+        guard.verify()
+        guard.step = 'READ_LIST_DATA'
     # An unknown empty state or incomplete list must not imply availability.
     for phrase in ('次へ','次のページ','さらに表示','読み込み中'):
         require(not page.get_by_text(phrase,exact=True).filter(visible=True).count())
@@ -198,6 +244,7 @@ def reservations(page):
         return set()
     table = one(tables)
     rows = table.locator('tr:visible').all()
+    require(rows)
     headers = [clean(h.inner_text()) for h in rows[0].locator('th,td').all()]
     require(headers[:3] == ['予約番号','利用日','時間'] and len(rows)>1)
     out=set()
@@ -240,14 +287,14 @@ def check():
                 login(page,user,password,guard)
                 guard.verify()
                 guard.step = 'READ_LIST'
-                reservations(page)
+                reservations(page,guard)
                 guard.step = 'FINAL_CHECK'
                 ctx.close()
                 guard.verify()
             except Exception:
                 # Fixed labels only. No URLs, fields, server text or exception details.
                 print('Verification step:',guard.step,guard.reason or 'NOT_CONFIRMED')
-                return 'LIST_UNVERIFIED' if guard.step == 'READ_LIST' else 'UNVERIFIED'
+                return 'LIST_UNVERIFIED' if guard.step.startswith('READ_LIST') else 'UNVERIFIED'
             return 'OK'
         finally:
             browser.close()
