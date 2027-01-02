@@ -123,6 +123,7 @@ class Requests(unittest.TestCase):
         self.guard.intercept(route)
         route.fetch.assert_called_once_with(max_redirects=0,timeout=12000)
         route.fulfill.assert_called_once()
+        self.assertEqual(self.guard.auth_status,200)
         self.guard.verify()
         read=self.route(app.HOME+'list','GET')
         self.guard.intercept(read)
@@ -310,7 +311,7 @@ class Navigation(unittest.TestCase):
                                + ";function submitLogin(form,action,event){event.preventDefault();form.action=action;"
                                + cls.mutation + "form.submit();}</script>")
                 elif self.path == '/web/rsvWUserAttestationLoginAction.do':
-                    self.reply(MENU.replace('>ログアウト','>✓ ログアウト'))
+                    self.reply(cls.auth_page)
                 else:
                     self.send_error(404)
 
@@ -328,6 +329,7 @@ class Navigation(unittest.TestCase):
     def setUp(self):
         type(self).posts=[]
         type(self).query_received=False
+        type(self).auth_page=MENU.replace('>ログアウト','>✓ ログアウト')
         for name,value in [('HOME',self.root),('allowed',lambda url: url.startswith(self.root))]:
             patcher=patch.object(app,name,value)
             patcher.start()
@@ -347,9 +349,40 @@ class Navigation(unittest.TestCase):
     def test_entry_then_login_and_listing(self):
         self.login_with('rsvWUserAttestationLoginAction.do')
         self.guard.verify()
-        self.assertEqual(app.reservations(self.page),{date(2027,1,9)})
+        self.guard.step='READ_LIST'
+        self.assertEqual(app.reservations(self.page,self.guard),{date(2027,1,9)})
+        self.assertEqual(self.guard.step,'READ_LIST_DATA')
         self.guard.verify()
         self.assertEqual(self.posts,[('/web/rsvWTransUserLoginAction.do',False),('/web/rsvWUserAttestationLoginAction.do',True)])
+
+    def test_returned_login_form_is_diagnostic_not_success(self):
+        type(self).auth_page=PAGES['login']+'<p>利用者番号に誤りがあります。</p>'
+        with self.assertRaises(Exception):
+            self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.step,'CHECK_SESSION')
+        self.assertEqual(self.guard.reason,'LOGIN_INPUT_MESSAGE')
+        self.assertEqual(len(self.posts),2)
+
+    def test_additional_authentication_stops_without_replay(self):
+        type(self).auth_page='<h2>認証コード</h2><input><button>確認</button>'
+        with self.assertRaises(Exception):
+            self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.reason,'ADDITIONAL_AUTH_SCREEN')
+        self.assertEqual(len(self.posts),2)
+
+    def test_verification_screen_stops_without_replay(self):
+        type(self).auth_page='<h2>ロボットではありません</h2><button>確認</button>'
+        with self.assertRaises(Exception):
+            self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.reason,'VERIFICATION_SCREEN')
+        self.assertEqual(len(self.posts),2)
+
+    def test_unknown_authentication_screen_stops(self):
+        type(self).auth_page='<h2>架空の個人情報</h2>'
+        with self.assertRaises(Exception):
+            self.login_with('rsvWUserAttestationLoginAction.do')
+        self.assertEqual(self.guard.reason,'SESSION_SCREEN_UNRECOGNIZED')
+        self.assertEqual(len(self.posts),2)
 
     def test_form_selected_login(self):
         self.login_with('rsvWUserAttestationLoginAction.do')
