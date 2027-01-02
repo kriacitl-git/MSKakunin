@@ -262,10 +262,11 @@ def reservations(page, guard=None):
     for phrase in ('次へ','次のページ','さらに表示','読み込み中'):
         require(not page.get_by_text(phrase,exact=True).filter(visible=True).count())
     tables = page.locator('table:visible').filter(has_text='予約番号')
+    body=page.locator('body').inner_text()
+    if '予約番号:' in clean(body) or '利用日:' in clean(body):
+        return mobile_dates(body)
     if not tables.count():
-        body=page.locator('body').inner_text()
-        if '予約番号' in body or '利用日:' in clean(body):
-            return mobile_dates(body)
+        require('予約番号' not in body)
         require(page.get_by_text(re.compile(r'^予約(?:情報|受付|データ)?(?:は|が)ありません。?$')).filter(visible=True).count()==1)
         return set()
     table = one(tables)
